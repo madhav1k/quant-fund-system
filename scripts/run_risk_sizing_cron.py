@@ -51,6 +51,7 @@ Usage:
 """
 
 import argparse
+import math
 import os
 import sys
 from datetime import date, timedelta
@@ -59,6 +60,8 @@ sys.path.insert(0, ".")
 
 from dotenv import load_dotenv
 load_dotenv()
+
+import pandas as pd
 
 from src.db import get_connection
 from src.hedge.volatility import daily_returns_pct, realized_volatility_annualized
@@ -110,24 +113,99 @@ def _fetch_stage4_accepted(cur, score_date):
     return cur.fetchall()
 
 
+def compute_realized_vol_from_prices(prices, window=REALIZED_VOL_WINDOW_DAYS):
+    """Annualized trailing realized volatility from oldest-first adjusted prices.
+
+    Returns None if fewer than `window + 1` valid positive prices are
+    present (computing `window` daily returns requires `window + 1` prices).
+    """
+    valid = []
+    for p in prices:
+        if p is None:
+            continue
+        val = float(p)
+        if not math.isfinite(val) or val <= 0:
+            continue
+        valid.append(val)
+    if len(valid) < window + 1:
+        return None
+    returns_pct = daily_returns_pct(pd.Series(valid))
+    return realized_volatility_annualized(returns_pct, window=window)
+
+
+def compute_position_size(
+    realized_vol,
+    base_dollar_amount=BASE_DOLLAR_AMOUNT,
+    target_volatility=TARGET_VOLATILITY,
+):
+    """DESIGN.md §3 Stage 5: Base_$1000 * (Target_vol / Stock_realized_vol).
+
+    Returns None when realized_vol is missing, non-positive, or non-finite.
+    """
+    if realized_vol is None or not math.isfinite(realized_vol) or realized_vol <= 0:
+        return None
+    return base_dollar_amount * (target_volatility / realized_vol)
+
+
+def size_candidates(
+    accepted,
+    vol_lookup,
+    base_dollar_amount=BASE_DOLLAR_AMOUNT,
+    target_volatility=TARGET_VOLATILITY,
+    daily_picks_count=DAILY_PICKS_COUNT,
+):
+    """Size Stage 4's accepted shortlist in rank order up to `daily_picks_count`.
+
+    `vol_lookup` is a callable `ticker -> Optional[float]` returning annualized
+    realized volatility. Returns `(sized, notes)` where `sized` is a list of
+    `(ticker, final_rank, realized_vol, position_size)` tuples.
+    """
+    sized = []
+    notes = []
+    for ticker, final_rank in accepted:
+        realized_vol = vol_lookup(ticker)
+        position_size = compute_position_size(
+            realized_vol,
+            base_dollar_amount=base_dollar_amount,
+            target_volatility=target_volatility,
+        )
+        if position_size is None:
+            notes.append(f"{ticker}: insufficient price history for realized vol, skipped")
+            continue
+        sized.append((ticker, final_rank, realized_vol, position_size))
+        if len(sized) == daily_picks_count:
+            break  # already have enough successfully-sized picks, no need to size the rest of the shortlist
+    return sized, notes
+
+
 def _fetch_realized_vol(cur, ticker, as_of_date):
+    """Trailing 21-trading-day annualized realized volatility from adjusted
+    close prices (`COALESCE(adj_close, close)`), bounded to recent history
+    via `PRICE_HISTORY_LOOKBACK_DAYS`.
+
+    Uses adjusted prices consistently with Stage 2 (data_fetch.py), Stage 3
+    labels (compute_labels.py), Stage 4 (run_correlation_filter_cron.py),
+    and the hedge sleeve (spy_data.py) so stock splits and dividends do not
+    inject phantom return spikes that crush position sizes.
+    """
+    lookback_start = as_of_date - timedelta(days=PRICE_HISTORY_LOOKBACK_DAYS)
     cur.execute(
         """
-        SELECT close FROM price_history
-        WHERE ticker = %s AND date <= %s
+        SELECT COALESCE(adj_close, close) AS price
+        FROM price_history
+        WHERE ticker = %s AND date <= %s AND date >= %s
+              AND COALESCE(adj_close, close) IS NOT NULL
+              AND COALESCE(adj_close, close) > 0
         ORDER BY date DESC
         LIMIT %s
         """,
-        (ticker, as_of_date, REALIZED_VOL_WINDOW_DAYS + 5),  # small buffer for pct_change's leading NaN
+        (ticker, as_of_date, lookback_start, REALIZED_VOL_WINDOW_DAYS + 1),
     )
     rows = cur.fetchall()
-    if len(rows) < REALIZED_VOL_WINDOW_DAYS:
+    if len(rows) < REALIZED_VOL_WINDOW_DAYS + 1:
         return None
-    closes = [float(r[0]) for r in reversed(rows)]  # reversed: oldest-first, matching pd.Series expected order
-    import pandas as pd
-    prices = pd.Series(closes)
-    returns_pct = daily_returns_pct(prices)
-    return realized_volatility_annualized(returns_pct, window=REALIZED_VOL_WINDOW_DAYS)
+    prices = [float(r[0]) for r in reversed(rows)]  # reversed: oldest-first, matching pd.Series expected order
+    return compute_realized_vol_from_prices(prices, window=REALIZED_VOL_WINDOW_DAYS)
 
 
 def main():
@@ -147,16 +225,12 @@ def main():
                     print(f"ERROR: no accepted correlation_filtered_shortlist rows for {score_date}. Run Stage 4 first.", file=sys.stderr)
                     sys.exit(1)
 
-                sized = []
-                for ticker, final_rank in accepted:
-                    realized_vol = _fetch_realized_vol(cur, ticker, score_date)
-                    if realized_vol is None or realized_vol <= 0:
-                        job.note(f"{ticker}: insufficient price history for realized vol, skipped")
-                        continue
-                    position_size = BASE_DOLLAR_AMOUNT * (TARGET_VOLATILITY / realized_vol)
-                    sized.append((ticker, final_rank, realized_vol, position_size))
-                    if len(sized) == DAILY_PICKS_COUNT:
-                        break  # already have enough successfully-sized picks, no need to size the rest of the shortlist
+                sized, notes = size_candidates(
+                    accepted,
+                    vol_lookup=lambda ticker: _fetch_realized_vol(cur, ticker, score_date),
+                )
+            for note in notes:
+                job.note(note)
 
             if not sized:
                 print("ERROR: no candidates could be sized (no realized_vol computable for any of them).", file=sys.stderr)
